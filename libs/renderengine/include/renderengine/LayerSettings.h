@@ -161,6 +161,7 @@ struct LayerSettings {
     gui::BoxShadowSettings boxShadowSettings;
 
     int backgroundBlurRadius = 0;
+    int32_t blurThrottlingTargetFps = 0;
     float backgroundBlurScale = 1.0f;
 
     std::vector<BlurRegion> blurRegions;
@@ -201,6 +202,7 @@ struct LayerSettings {
 
     bool lutSourceIsHwc = false;
 // QTI_END: 2025-12-24: Display: [Lut] Bypass eotf when using hwc lut
+    uint32_t uniqueLayerId;
 };
 
 // Keep in sync with custom comparison function in
