@@ -1210,7 +1210,8 @@ void SkiaRenderEngine::drawLayersInternal(
                         regionsPerRadius.erase(layer.backgroundBlurRadius);
                     }
 
-                    // Draw remaining regions for each blur radius.
+                    // Draw remaining regions for each blur radius, blurring only the regions plus
+                    // the radius around them (further for refracting glass).
                     for (const auto& [radius, regions] : regionsPerRadius) {
                         {
                             SFTRACE_NAME("BlurRegion");
