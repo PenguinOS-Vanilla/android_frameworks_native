@@ -639,7 +639,9 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
     }
 
     if (effectRegion.isRect()) {
-        if (blurAlpha == 1.0f) {
+        // Plain window blurs can be partly transparent at the edges, so blend them instead of using
+        // kSrc.
+        if (blurAlpha == 1.0f && material >= 0) {
             paint.setBlendMode(SkBlendMode::kSrc);
         }
         canvas->drawRect(effectRegion.rect(), paint);
