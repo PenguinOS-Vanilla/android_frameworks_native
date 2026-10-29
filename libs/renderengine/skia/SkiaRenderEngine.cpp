@@ -1224,12 +1224,16 @@ void SkiaRenderEngine::drawLayersInternal(
                     // the radius around them (further for refracting glass).
                     for (const auto& [radius, regions] : regionsPerRadius) {
                         SkRect regionsRect = SkRect::MakeEmpty();
-                        for (const BlurRegion& region : regions) {
-                            regionsRect.join(
-                                    canvas->getTotalMatrix().mapRect(getBlurRRect(region).rect()));
-                        }
                         const float margin = canvas->getTotalMatrix().mapRadius(radius);
-                        regionsRect.outset(margin, margin);
+                        for (const BlurRegion& region : regions) {
+                            const SkRRect rrect = getBlurRRect(region);
+                            SkRect rect = canvas->getTotalMatrix().mapRect(rrect.rect());
+                            const float reach = canvas->getTotalMatrix().mapRadius(
+                                    mBlurFilter->lensReach(rrect, region.material));
+                            const float outset = std::max(margin, reach);
+                            rect.outset(outset, outset);
+                            regionsRect.join(rect);
+                        }
                         SkRect regionsBlurRect = blurRect;
                         if (!regionsBlurRect.intersect(regionsRect)) {
                             continue;
