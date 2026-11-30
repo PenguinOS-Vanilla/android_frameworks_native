@@ -195,6 +195,7 @@ RefreshRateOverlay::~RefreshRateOverlay() {
         }
         mPollCondition.notify_all();
         mPanelPollThread.join();
+        armPanelRefreshCounter(false);
     }
 
     for (const auto& pair : mBufferCache) {
@@ -300,7 +301,22 @@ void RefreshRateOverlay::startPanelRefreshPoller() {
             base::GetProperty("ro.surface_flinger.panel_refresh_rate_node", "");
     if (nodePath.empty()) return;
 
+    armPanelRefreshCounter(true);
     mPanelPollThread = std::thread([this, nodePath] { panelRefreshPollLoop(nodePath); });
+}
+
+void RefreshRateOverlay::armPanelRefreshCounter(bool arm) {
+    // Some panel rate nodes only count while an interrupt is armed. sys.sf.panel_te is 1 while an
+    // overlay polls, so the device can arm it only then.
+    static std::mutex sArmMutex;
+    static int sActivePollers = 0;
+
+    std::lock_guard lock(sArmMutex);
+    if (arm) {
+        if (sActivePollers++ == 0) base::SetProperty("sys.sf.panel_te", "1");
+    } else if (sActivePollers > 0) {
+        if (--sActivePollers == 0) base::SetProperty("sys.sf.panel_te", "0");
+    }
 }
 
 void RefreshRateOverlay::panelRefreshPollLoop(const std::string& nodePath) {

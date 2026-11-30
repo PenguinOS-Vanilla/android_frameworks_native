@@ -76,6 +76,9 @@ private:
     // rate reported by mode changes.
     void startPanelRefreshPoller();
     void panelRefreshPollLoop(const std::string& nodePath);
+    // Counts running pollers across overlays and sets sys.sf.panel_te to 1 on
+    // the first start and 0 on the last stop.
+    static void armPanelRefreshCounter(bool arm);
     bool usesPanelRefreshRate() const { return mPanelPollThread.joinable(); }
 
     using Buffers = std::vector<sp<GraphicBuffer>>;
