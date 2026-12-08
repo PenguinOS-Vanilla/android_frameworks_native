@@ -1238,13 +1238,19 @@ void SkiaRenderEngine::drawLayersInternal(
                 }
 
                 sk_sp<SkImage> temporaryBlurredImage = nullptr; // Might be reused by blur regions.
+                const bool shadeLayer = layer.name.starts_with("VRI-NotificationShade#");
+                // With the shade's Liquid Glass off, its blurs stay plain AOSP blurs.
+                const bool plainShade = shadeLayer && !BlurFilter::shadeGlass();
+                const auto regionMaterial = [plainShade](const BlurRegion& region) {
+                    return plainShade && region.material == 0 ? -1 : region.material;
+                };
                 nsecs_t targetIntervalNs = (layer.blurThrottlingTargetFps > 0)
                         ? static_cast<nsecs_t>(1e9f / layer.blurThrottlingTargetFps)
                         : 0;
 
                 const auto generateBlurredImage = [&](uint32_t radius,
                                                       const SkRect& rect) -> sk_sp<SkImage> {
-                    radius = mBlurFilter->glassBlurRadius(radius);
+                    if (!plainShade) radius = mBlurFilter->glassBlurRadius(radius);
                     BlurCacheKey key(display.namePlusId, layer.uniqueLayerId, radius);
                     // Reuse the cached blur result if the layer has blur throttling enabled and the
                     // cache is still valid.
@@ -1283,8 +1289,7 @@ void SkiaRenderEngine::drawLayersInternal(
 
                     // Only the shade's backdrop is Liquid Glass; any other window blur, such as
                     // home's wallpaper blur while an app closes, stays a plain blur.
-                    const int32_t material =
-                            layer.name.starts_with("VRI-NotificationShade#") ? 0 : -1;
+                    const int32_t material = shadeLayer && !plainShade ? 0 : -1;
                     mBlurFilter->drawBlurRegion(canvas, bounds, layer.backgroundBlurRadius,
                                                 layer.backgroundBlurScale, 1.0f, blurRect,
                                                 temporaryBlurredImage, blurInput, material);
@@ -1312,13 +1317,13 @@ void SkiaRenderEngine::drawLayersInternal(
                     }
 
                     const auto drawRegion =
-                            [this, canvas,
-                             &blurInput](const sk_sp<SkImage>& temporaryBlurredImage,
-                                         const SkRect& blurredRect, const BlurRegion& region) {
+                            [this, canvas, &blurInput,
+                             &regionMaterial](const sk_sp<SkImage>& temporaryBlurredImage,
+                                              const SkRect& blurredRect, const BlurRegion& region) {
                                 mBlurFilter->drawBlurRegion(canvas, getBlurRRect(region),
                                                             region.blurRadius, 1.0f, region.alpha,
                                                             blurredRect, temporaryBlurredImage,
-                                                            blurInput, region.material);
+                                                            blurInput, regionMaterial(region));
                             };
 
                     // Reuse existing temporaryBlurredImage from background blur for any regions
@@ -1341,7 +1346,7 @@ void SkiaRenderEngine::drawLayersInternal(
                             const SkRRect rrect = getBlurRRect(region);
                             SkRect rect = canvas->getTotalMatrix().mapRect(rrect.rect());
                             const float reach = canvas->getTotalMatrix().mapRadius(
-                                    mBlurFilter->lensReach(rrect, region.material));
+                                    mBlurFilter->lensReach(rrect, regionMaterial(region)));
                             const float outset = std::max(margin, reach);
                             rect.outset(outset, outset);
                             regionsRect.join(rect);

@@ -437,6 +437,11 @@ static void applyGlassTint(float& gain, float& lift) {
     }
 }
 
+bool BlurFilter::shadeGlass() {
+    static CachedProperty prop("persist.sys.penguin.liquid_glass_shade");
+    return lookPercent(prop, 1, 0, 1) != 0;
+}
+
 uint32_t BlurFilter::glassBlurRadius(uint32_t radius) const {
     if (!mLiquidGlass || radius == 0) return radius;
     return std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(radius * glassBlurScale())));

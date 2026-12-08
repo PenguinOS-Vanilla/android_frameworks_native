@@ -76,6 +76,10 @@ public:
     // The blur radius scaled by Penguin Laboratory's Blur slider while Liquid Glass is on.
     uint32_t glassBlurRadius(uint32_t radius) const;
 
+    // Whether the shade (Quick Settings and notifications) uses Liquid Glass; when off it keeps
+    // the plain blur while the rest of the system stays glass.
+    static bool shadeGlass();
+
     // Picks Liquid Glass or plain blur for the display about to be drawn.
     void setDisplay(const std::string& namePlusId);
 
