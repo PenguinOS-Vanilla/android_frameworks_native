@@ -1244,6 +1244,7 @@ void SkiaRenderEngine::drawLayersInternal(
 
                 const auto generateBlurredImage = [&](uint32_t radius,
                                                       const SkRect& rect) -> sk_sp<SkImage> {
+                    radius = mBlurFilter->glassBlurRadius(radius);
                     BlurCacheKey key(display.namePlusId, layer.uniqueLayerId, radius);
                     // Reuse the cached blur result if the layer has blur throttling enabled and the
                     // cache is still valid.

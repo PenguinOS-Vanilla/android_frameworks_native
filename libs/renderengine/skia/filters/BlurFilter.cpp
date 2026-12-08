@@ -405,6 +405,43 @@ static float refractionStrength() {
     return std::max(tune("lens", amount * 0.015f), 0.0f);
 }
 
+// Penguin Laboratory's appearance sliders, in percent, set by the window manager.
+static int lookPercent(CachedProperty& prop, int fallback, int lo, int hi) {
+    const std::string& value = prop.get();
+    return std::clamp(value.empty() ? fallback : std::atoi(value.c_str()), lo, hi);
+}
+
+static float glassBlurScale() {
+    static CachedProperty prop("persist.sys.penguin.liquid_glass_blur");
+    return lookPercent(prop, 100, 0, 200) / 100.0f;
+}
+
+// -1 darkest to 1 lightest.
+static float glassTint() {
+    static CachedProperty prop("persist.sys.penguin.liquid_glass_tint");
+    return lookPercent(prop, 0, -100, 100) / 100.0f;
+}
+
+static float glassHighlight() {
+    static CachedProperty prop("persist.sys.penguin.liquid_glass_highlight");
+    return lookPercent(prop, 100, 0, 200) / 100.0f;
+}
+
+// Darkens by scaling the gain down, lightens by lifting towards white.
+static void applyGlassTint(float& gain, float& lift) {
+    const float tint = glassTint();
+    if (tint < 0.0f) {
+        gain *= 1.0f + 0.45f * tint;
+    } else {
+        lift += 0.2f * tint;
+    }
+}
+
+uint32_t BlurFilter::glassBlurRadius(uint32_t radius) const {
+    if (!mLiquidGlass || radius == 0) return radius;
+    return std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(radius * glassBlurScale())));
+}
+
 // One dp in pixels, for the rim's width.
 static float densityScale() {
     static const float scale = [] {
@@ -445,7 +482,7 @@ static GlassLens glassLens(const SkRRect& region, int32_t material, bool liquidG
     lens.scale = std::tan(static_cast<float>(M_PI_2) - std::asin(1.0f / lens.ior));
     if (material == 11) {
         lens.rimWidth = tune("lens_rim_dp", 1.5f) * densityScale();
-        lens.rimStrength = std::max(tune("lens_rim", 0.35f), 0.0f);
+        lens.rimStrength = std::max(tune("lens_rim", 0.35f), 0.0f) * glassHighlight();
     }
     return lens;
 }
@@ -646,12 +683,15 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         glass.uniform("color3") = layers.colors[3];
         // With Liquid Glass, the dark notification card is a denser frost so white text stays
         // readable.
-        glass.uniform("lift") = material == 11 ? SkV4{1.0f, 0.0f, 1.0f, 0.0f}
+        SkV4 lift = material == 11 ? SkV4{1.0f, 0.0f, 1.0f, 0.0f}
                 : material == 7 && mLiquidGlass
                 ? SkV4{tune("card_gain", 0.6f), tune("card_add", 0.0f), tune("card_sat", 1.5f),
                        0.0f}
                 : SkV4{tune("cos_gain", 1.0f), tune("cos_add", 0.0f),
                        tune("cos_sat", 1.0f), 0.0f};
+        if (mLiquidGlass) applyGlassTint(lift.x, lift.y);
+        glass.uniform("lift") = lift;
+        const float highlight = mLiquidGlass ? glassHighlight() : 1.0f;
         const SkRect& rect = effectRegion.rect();
         const float corner = effectRegion.radii(SkRRect::kUpperLeft_Corner).fX;
         float edge[16] = {};
@@ -659,7 +699,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         if ((material >= 1 && material <= 4) || (material >= 7 && material <= 10)) {
             const CosRimTemplate& rim = cosRimTemplate(material);
             const float px = tune("cos_rim_px", 0.875f);
-            const float strength = tune("cos_rim", 1.0f);
+            const float strength = tune("cos_rim", 1.0f) * highlight;
             const float edgeValues[16] = {1, 1, 1,
                                           rim.nearWidth * px, rim.nearWidth * px * 2,
                                           rim.farWidth * px, rim.farWidth * px * 2,
@@ -668,7 +708,8 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                                           cosRimRatio(rect.width(), rect.height(), corner), 10,
                                           0.5f};
             std::copy(std::begin(edgeValues), std::end(edgeValues), edge);
-            const float glowValues[9] = {rim.glowAlpha * tune("cos_glow", 1.0f), 0, 40 * px, 0,
+            const float glowValues[9] = {rim.glowAlpha * tune("cos_glow", 1.0f) * highlight, 0,
+                                         40 * px, 0,
                                          rim.glowOffset * px, 1.3f, 1.3f, 20, 0.5f};
             std::copy(std::begin(glowValues), std::end(glowValues), glow);
         }
@@ -711,20 +752,26 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         glass.uniform("radius") = radius;
         glass.uniform("band") = band;
         setLensUniforms(glass, glassLens(effectRegion, material, mLiquidGlass));
-        glass.uniform("rim") = slab && !navigator ? tune("rim", 0.0f) : 0.0f;
+        glass.uniform("rim") =
+                slab && !navigator ? tune("rim", 0.0f) * glassHighlight() : 0.0f;
+        float gain;
+        float lift;
         if (navigator) {
             // As the Lab's bar: the backdrop's own colours and brightness, only softened.
             glass.uniform("saturation") = tune("nav_sat", 1.0f);
-            glass.uniform("gain") = tune("nav_gain", 1.0f);
-            glass.uniform("lift") = 0.0f;
+            gain = tune("nav_gain", 1.0f);
+            lift = 0.0f;
             glass.uniform("edgeClear") = tune("nav_edge_clear", 0.0f);
         } else {
             // A whole window's backdrop, such as the shade's, gets iOS's vivid blur.
             glass.uniform("saturation") = slab ? tune("slab_sat", 1.1f) : tune("window_sat", 0.5f);
-            glass.uniform("gain") = slab ? tune("slab_gain", 0.9f) : tune("window_gain", 1.04f);
-            glass.uniform("lift") = slab ? tune("slab_lift", 0.0f) : tune("window_lift", 0.02f);
+            gain = slab ? tune("slab_gain", 0.9f) : tune("window_gain", 1.04f);
+            lift = slab ? tune("slab_lift", 0.0f) : tune("window_lift", 0.02f);
             glass.uniform("edgeClear") = tune("edge_clear", 0.08f);
         }
+        applyGlassTint(gain, lift);
+        glass.uniform("gain") = gain;
+        glass.uniform("lift") = lift;
         paint.setShader(glass.makeShader());
         if (slab) {
             paint.setAntiAlias(true);

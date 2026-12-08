@@ -73,6 +73,9 @@ public:
     // the blurred backdrop can be made to cover it. 0 for glass that does not refract.
     float lensReach(const SkRRect& region, int32_t material) const;
 
+    // The blur radius scaled by Penguin Laboratory's Blur slider while Liquid Glass is on.
+    uint32_t glassBlurRadius(uint32_t radius) const;
+
     // Picks Liquid Glass or plain blur for the display about to be drawn.
     void setDisplay(const std::string& namePlusId);
 
