@@ -69,6 +69,13 @@ public:
 
     float getMaxCrossFadeRadius() const;
 
+    // A corner fade region (see CornerGlassBackdrop in SystemUI): the material carries the
+    // anchor side, the fully covered reach and the dim. Kept below 2^24, as it travels as a float.
+    static constexpr int32_t kCornerFadeMaterial = 0x400000;
+    static bool isCornerFade(int32_t material) {
+        return material >= kCornerFadeMaterial && material < 2 * kCornerFadeMaterial;
+    }
+
     // How far beyond the region its glass rim refracts from, in the region coordinates, so
     // the blurred backdrop can be made to cover it. 0 for glass that does not refract.
     float lensReach(const SkRRect& region, int32_t material) const;
@@ -99,6 +106,9 @@ private:
     // PenguinOS Liquid Glass: rounded blur regions drawn as a lens with a lit rim
     const sk_sp<SkRuntimeEffect> mLiquidGlassEffect;
     const sk_sp<SkRuntimeEffect> mCosGlassEffect;
+    // The large-screen shade's backdrop: one region blurred and dimmed fully behind the panel,
+    // fading out past it.
+    const sk_sp<SkRuntimeEffect> mCornerFadeEffect;
     bool mLiquidGlass = false;
 };
 

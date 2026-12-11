@@ -132,6 +132,36 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_SKSL R"(
     }
 )");
 
+const SkString kEffectSource_CornerFadeEffect(R"(
+    uniform shader blurredInput;
+    uniform shader originalInput;
+    uniform float2 origin;
+    uniform float2 extent;
+    uniform float2 inner;
+    uniform float anchorRight;
+    uniform float mixFactor;
+    uniform half saturation;
+    uniform half gain;
+    uniform half lift;
+    uniform half dim;
+
+    half4 main(float2 p) {
+        float2 q = p - origin;
+        if (anchorRight > 0.5) q.x = extent.x - q.x;
+        // Full inside the inner reach, easing out to nothing at the region's outer edges.
+        float2 d = max((q - inner) / max(extent - inner, float2(1.0)), float2(0.0));
+        float t = clamp(length(d), 0.0, 1.0);
+        half mask = half(1.0 - t * t * (3.0 - 2.0 * t));
+        if (mask <= 0.0) return half4(0.0);
+        half4 b = blurredInput.eval(p);
+        half y = dot(b.rgb, half3(0.2126, 0.7152, 0.0722));
+        b.rgb = clamp(mix(half3(y), b.rgb, saturation) * gain + lift * b.a, half3(0.0), half3(b.a));
+        if (mixFactor < 1.0) b = mix(originalInput.eval(p), b, half(mixFactor));
+        b.rgb *= 1.0 - dim;
+        return b * mask;
+    }
+)");
+
 const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
     uniform shader blurredInput;
     uniform half4 modes;
@@ -649,7 +679,8 @@ BlurFilter::BlurFilter(RuntimeEffectManager& effectManager, const float maxCross
       : mMaxCrossFadeRadius(maxCrossFadeRadius),
         mMixEffect(effectManager.mKnownEffects[kBlurFilter_MixEffect]),
         mLiquidGlassEffect(effectManager.mKnownEffects[kLiquidGlassEffect]),
-        mCosGlassEffect(effectManager.mKnownEffects[kCosGlassEffect]) {}
+        mCosGlassEffect(effectManager.mKnownEffects[kCosGlassEffect]),
+        mCornerFadeEffect(effectManager.mKnownEffects[kCornerFadeEffect]) {}
 
 float BlurFilter::getMaxCrossFadeRadius() const {
     return mMaxCrossFadeRadius;
@@ -670,6 +701,44 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
     SkSamplingOptions linearSampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
     const auto blurShader = blurredImage->makeShader(SkTileMode::kMirror, SkTileMode::kMirror,
                                                      linearSampling, &blurMatrix);
+
+    if (isCornerFade(material) && mCornerFadeEffect != nullptr) {
+        const SkRect& rect = effectRegion.rect();
+        SkRuntimeShaderBuilder fade(mCornerFadeEffect);
+        fade.child("blurredInput") = blurShader;
+        float mix = 1.0f;
+        if (input != nullptr && blurRadius < mMaxCrossFadeRadius) {
+            SkMatrix inputMatrix;
+            if (!canvas->getTotalMatrix().invert(&inputMatrix)) {
+                ALOGE("matrix was unable to be inverted");
+            }
+            fade.child("originalInput") = input->makeShader(SkTileMode::kMirror,
+                                                            SkTileMode::kMirror, linearSampling,
+                                                            inputMatrix);
+            mix = blurRadius / mMaxCrossFadeRadius;
+        } else {
+            fade.child("originalInput") = blurShader;
+        }
+        const float fracX = ((material >> 8) & 0xff) / 255.0f;
+        const float fracY = (material & 0xff) / 255.0f;
+        fade.uniform("origin") = SkV2{rect.fLeft, rect.fTop};
+        fade.uniform("extent") = SkV2{rect.width(), rect.height()};
+        fade.uniform("inner") = SkV2{rect.width() * fracX, rect.height() * fracY};
+        fade.uniform("anchorRight") = static_cast<float>((material >> 16) & 1);
+        fade.uniform("mixFactor") = mix;
+        float gain = 1.0f;
+        float lift = 0.0f;
+        if (mLiquidGlass) applyGlassTint(gain, lift);
+        fade.uniform("saturation") = mLiquidGlass ? tune("corner_sat", 1.15f) : 1.0f;
+        fade.uniform("gain") = gain;
+        fade.uniform("lift") = lift;
+        fade.uniform("dim") = ((material >> 17) & 0x1f) / 50.0f;
+        paint.setShader(fade.makeShader());
+        // Outside the mask the shader is transparent, so it must blend over what is behind.
+        paint.setBlendMode(SkBlendMode::kSrcOver);
+        canvas->drawRect(rect, paint);
+        return;
+    }
 
     if (material == 0 && mLiquidGlass && mCosGlassEffect != nullptr && cosGlassStyle()) {
         material = effectRegion.isRect() ? 5 : 1;

@@ -1312,9 +1312,13 @@ void SkiaRenderEngine::drawLayersInternal(
                     // semi-arbitrarily.
                     using BlurRegionList = ftl::SmallVector<BlurRegion, 4>;
                     ftl::SmallMap<uint32_t, BlurRegionList, 2> regionsPerRadius;
-                    for (const bool panel : {true, false}) {
+                    const auto drawOrder = [](const BlurRegion& region) {
+                        if (BlurFilter::isCornerFade(region.material)) return 0;
+                        return region.material >= 5 ? 1 : 2;
+                    };
+                    for (const int order : {0, 1, 2}) {
                         for (const BlurRegion& region : layer.blurRegions) {
-                            if (region.blurRadius > 0 && (region.material >= 5) == panel) {
+                            if (region.blurRadius > 0 && drawOrder(region) == order) {
                                 const auto& [entry, _] =
                                         regionsPerRadius.try_emplace(region.blurRadius,
                                                                      BlurRegionList());
