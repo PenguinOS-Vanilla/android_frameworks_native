@@ -109,6 +109,7 @@ private:
     // The large-screen shade's backdrop: one region blurred and dimmed fully behind the panel,
     // fading out past it.
     const sk_sp<SkRuntimeEffect> mCornerFadeEffect;
+    const sk_sp<SkRuntimeEffect> mLensGlassEffect;
     bool mLiquidGlass = false;
 };
 
