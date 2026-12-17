@@ -38,6 +38,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include "RuntimeEffectManager.h"
 
@@ -174,6 +176,9 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
     uniform float radius;
     uniform float edge[16];
     uniform float glow[9];
+    uniform float axRim[20];
+    uniform half4 axRimColor;
+    uniform half4 axTint;
 
     float rbox(float2 p, float2 b, float r) {
         float2 q = abs(p) - b + r;
@@ -267,6 +272,88 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
         }
         return c;
     }
+    // Penguin Laboratory's edge highlight (Settings.Global ax_blur_rim_*), as the client painter
+    // draws it: axRim[0] 1 frosted, 2 directional; see BlurFilter::drawBlurRegion.
+    float axEdgeProfile(float x) {
+        if (x <= 0.0 || x >= 1.0) return 0.0;
+        if (x < 0.2) return x / 0.2 * 0.7;
+        if (x < 0.5) return mix(0.7, 1.0, (x - 0.2) / 0.3);
+        if (x < 0.8) return mix(1.0, 0.5, (x - 0.5) / 0.3);
+        return mix(0.5, 0.0, (x - 0.8) / 0.2);
+    }
+    float axGlowProfile(float x) {
+        if (x <= 0.0 || x >= 1.0) return 0.0;
+        if (x < 0.08) return x / 0.08;
+        if (x < 0.2) return mix(1.0, 0.72, (x - 0.08) / 0.12);
+        if (x < 0.4) return mix(0.72, 0.38, (x - 0.2) / 0.2);
+        if (x < 0.65) return mix(0.38, 0.12, (x - 0.4) / 0.25);
+        return mix(0.12, 0.0, (x - 0.65) / 0.35);
+    }
+    float axCurve(float x, float k) {
+        if (x >= 0.85) return 1.0;
+        float t = clamp(mix(0.5, 1.0, pow(clamp(x, 0.0, 1.0), 0.5)), 0.0, 1.0);
+        t = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+        return 1.0 - pow(1.0 - (t - 0.5) * 2.0, k);
+    }
+    float axCurved(float2 p, float2 b, float r, float e, float k) {
+        float d = rbox(p, b, r);
+        if (d < -e) return -e;
+        if (d < 0.0) return -axCurve(-d / e, k) * e;
+        return d;
+    }
+    float axLight(float3 n, float3 l, float intensity) {
+        float dp = dot(n, normalize(l));
+        float f = 1.0 - acos(clamp(dp, -1.0, 1.0)) / (3.1415926 * max(0.05, axRim[6]));
+        return max(dp, 0.0) * max(intensity * f, 0.0);
+    }
+    half3 axRimLight(float2 pos, float2 halfSize, float corner, float d, half3 color) {
+        if (d >= 0.0) return color;
+        half3 rimColor = axRimColor.rgb;
+        if (axRim[0] > 1.5) {
+            float e = clamp(axRim[7], 1.0, min(halfSize.x, halfSize.y));
+            if (d <= -e) return color;
+            float k = max(axRim[8], 0.5);
+            float s = -axCurved(pos, halfSize, corner, e, k) / e;
+            if (s <= 0.0 || 1.0 - s <= 0.0001) return color;
+            float2 g = float2(axCurved(pos + float2(1.0, 0.0), halfSize, corner, e, k) -
+                                      axCurved(pos - float2(1.0, 0.0), halfSize, corner, e, k),
+                              axCurved(pos + float2(0.0, 1.0), halfSize, corner, e, k) -
+                                      axCurved(pos - float2(0.0, 1.0), halfSize, corner, e, k)) *
+                    0.5;
+            float3 n = normalize(float3(g, 1.0));
+            float3 ln = float3(n.x, -n.y, sqrt(max(0.0, 1.0 - dot(n.xy, n.xy))));
+            float3 l = float3(axRim[2], axRim[3], -0.05);
+            float c = max(axLight(ln, l, axRim[4]) +
+                                  axLight(ln, l * float3(-1.0, -1.0, 1.0), axRim[5]),
+                          0.0);
+            float raw = pow(c * 0.5, 0.85);
+            float a = raw / (raw + 0.85) * smoothstep(0.0, 1.2, -d) * axRim[1];
+            return mix(color, rimColor, half(clamp(a, 0.0, 1.0)));
+        }
+        // Frosted: a thin edge line over a soft inner glow, brighter along the bottom.
+        float2 q = abs(pos) - halfSize + corner;
+        bool arc = q.x > 0.0 && q.y > 0.0;
+        float2 nIn = arc ? -normalize(q) * sign(pos)
+                         : (q.x > q.y ? float2(-sign(pos.x), 0.0) : float2(0.0, -sign(pos.y)));
+        float taper = arc ? pow(clamp(2.0 * abs(nIn.x * nIn.y), 0.0, 1.0), axRim[17]) : 0.0;
+        float widthScale = 1.0 - taper * (1.0 - axRim[15]);
+        float alphaScale = 1.0 - taper * (1.0 - axRim[16]);
+        float side = axRim[11];
+        float edgeAlpha = side + abs(nIn.y) * ((nIn.y >= 0.0 ? axRim[9] : axRim[10]) - side);
+        float peak = axRim[1] * edgeAlpha * alphaScale;
+        float limit = min(min(halfSize.x, halfSize.y) * 0.9, arc ? corner * 0.95 : 1e6);
+        float glowW = min(axRim[13], limit) * widthScale;
+        float edgeW = min(axRim[12], limit) * widthScale;
+        if (glowW > 0.0) {
+            color = mix(color, rimColor,
+                        half(clamp(peak * axRim[14] * axGlowProfile(-d / glowW), 0.0, 1.0)));
+        }
+        if (edgeW > 0.0) {
+            color = mix(color, rimColor, half(clamp(peak * axEdgeProfile(-d / edgeW), 0.0, 1.0)));
+        }
+        return color;
+    }
+
     half3 layer(half3 col, half mode, half4 c) {
         if (mode == 1) {
             col = mix(col, c.rgb, c.a);
@@ -307,9 +394,13 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
         rgb = rgb * lift.x + lift.y;
         half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
         rgb = saturate(mix(half3(luma), rgb, lift.z));
+        rgb = mix(rgb, axTint.rgb, axTint.a);
         if (edge[7] + edge[8] > 0.0 || glow[0] > 0.0) {
             rgb = innerGlow(xy, pos, halfSize, corner, d, rgb);
             rgb = rimLight(pos, halfSize, d, rgb, col.rgb);
+        }
+        if (axRim[0] > 0.0) {
+            rgb = axRimLight(pos, halfSize, corner, d, rgb);
         }
         if (lensRim.y > 0.0) {
             // Light from the top left catches the rim where it faces it and bounces faintly off
@@ -465,6 +556,75 @@ static void applyGlassTint(float& gain, float& lift) {
     } else {
         lift += 0.2f * tint;
     }
+}
+
+// Penguin Laboratory's edge highlight, mirrored by the window manager from Settings.Global
+// ax_blur_rim_*: style (0 frosted, 1 directional), strength %, light angle, light %, opposite %,
+// angle range %, glass edge (0.1 dp), glass edge power (0.1), top %, bottom %, side %,
+// edge (0.1 dp), glow depth (0.1 dp), glow %, corner width %, corner alpha %, corner taper (0.1),
+// colour (hex ARGB). Empty when off.
+struct AxRim {
+    bool on = false;
+    float u[20] = {};
+    SkV4 color{1, 1, 1, 1};
+};
+
+static float densityScale();
+
+static const AxRim& axRim() {
+    static CachedProperty prop("persist.sys.penguin.liquid_glass_rim");
+    static std::string parsed("\x01");
+    static AxRim rim;
+    const std::string& value = prop.get();
+    if (value == parsed) return rim;
+    parsed = value;
+    rim = AxRim();
+    std::vector<std::string> fields;
+    size_t start = 0;
+    while (start <= value.size()) {
+        size_t end = value.find(',', start);
+        if (end == std::string::npos) end = value.size();
+        fields.push_back(value.substr(start, end - start));
+        start = end + 1;
+    }
+    if (fields.size() < 18) return rim;
+    float v[17];
+    for (int i = 0; i < 17; i++) v[i] = std::atoi(fields[i].c_str());
+    const uint32_t argb = static_cast<uint32_t>(std::strtoul(fields[17].c_str(), nullptr, 16));
+    const float dp = densityScale();
+    const float angle = v[2] * static_cast<float>(M_PI) / 180.0f;
+    const float alpha = (argb >> 24) / 255.0f;
+    const float u[18] = {v[0] == 1 ? 2.0f : 1.0f,
+                         std::clamp(v[1] / 100.0f, 0.0f, 1.0f) * alpha,
+                         std::cos(angle), std::sin(angle),
+                         std::max(v[3] / 100.0f, 0.0f), std::max(v[4] / 100.0f, 0.0f),
+                         std::max(v[5] / 100.0f, 0.05f),
+                         std::max(v[6] / 10.0f * dp, 1.0f), std::max(v[7] / 10.0f, 0.5f),
+                         v[8] / 100.0f, v[9] / 100.0f, v[10] / 100.0f,
+                         std::max(v[11] / 10.0f * dp, 0.0f), std::max(v[12] / 10.0f * dp, 0.0f),
+                         v[13] / 100.0f, v[14] / 100.0f, v[15] / 100.0f,
+                         std::max(v[16] / 10.0f, 0.1f)};
+    std::copy(std::begin(u), std::end(u), rim.u);
+    rim.color = SkV4{((argb >> 16) & 0xff) / 255.0f, ((argb >> 8) & 0xff) / 255.0f,
+                     (argb & 0xff) / 255.0f, 1.0f};
+    rim.on = rim.u[1] > 0.0f;
+    return rim;
+}
+
+// Penguin Laboratory's blur tint (Settings.Global ax_blur_tint_override_*), resolved to hex ARGB
+// by the window manager. Empty when off.
+static SkV4 axTint() {
+    static CachedProperty prop("persist.sys.penguin.liquid_glass_ax_tint");
+    static std::string parsed("\x01");
+    static SkV4 tint{0, 0, 0, 0};
+    const std::string& value = prop.get();
+    if (value == parsed) return tint;
+    parsed = value;
+    const uint32_t argb =
+            value.empty() ? 0 : static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 16));
+    tint = SkV4{((argb >> 16) & 0xff) / 255.0f, ((argb >> 8) & 0xff) / 255.0f,
+                (argb & 0xff) / 255.0f, (argb >> 24) / 255.0f};
+    return tint;
 }
 
 bool BlurFilter::shadeGlass() {
@@ -770,7 +930,15 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         const float corner = effectRegion.radii(SkRRect::kUpperLeft_Corner).fX;
         float edge[16] = {};
         float glow[9] = {};
-        if ((material >= 1 && material <= 4) || (material >= 7 && material <= 10)) {
+        // The cards' materials take Penguin Laboratory's edge highlight and tint in place of
+        // their own rim.
+        const bool card = (material >= 1 && material <= 4) || (material >= 7 && material <= 10);
+        const AxRim& ax = axRim();
+        static const float kNoRim[20] = {};
+        glass.uniform("axRim").set(card && ax.on ? ax.u : kNoRim, 20);
+        glass.uniform("axRimColor") = ax.color;
+        glass.uniform("axTint") = card ? axTint() : SkV4{0, 0, 0, 0};
+        if (card && !ax.on) {
             const CosRimTemplate& rim = cosRimTemplate(material);
             const float px = tune("cos_rim_px", 0.875f);
             const float strength = tune("cos_rim", 1.0f) * highlight;
