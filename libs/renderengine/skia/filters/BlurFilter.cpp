@@ -393,6 +393,13 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
         rgb = layer(rgb, modes.w, color3);
         rgb = rgb * lift.x + lift.y;
         half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
+        // Level off below lift.w, so white text stays readable.
+        if (lift.w > 0.3 && luma > 0.3) {
+            half room = lift.w - 0.3;
+            half level = 0.3 + room * (1.0 - exp((0.3 - luma) / room));
+            rgb *= level / luma;
+            luma = level;
+        }
         rgb = saturate(mix(half3(luma), rgb, lift.z));
         rgb = mix(rgb, axTint.rgb, axTint.a);
         if (edge[7] + edge[8] > 0.0 || glow[0] > 0.0) {
@@ -501,6 +508,58 @@ static float tune(const char* name, float fallback) {
     return end != value.c_str() ? parsed : fallback;
 }
 
+// "depth,bend,chroma,frost" in percent, set by the window manager; empty when off.
+struct LensLook {
+    bool on = false;
+    float bevelDp = 0.0f;
+    float refractionDp = 0.0f;
+    float chromatic = 0.0f;
+    float frost = 0.0f;
+};
+
+static const LensLook& lensLook() {
+    static CachedProperty prop("persist.sys.penguin.liquid_glass_lens");
+    static std::string parsed = "\x01";
+    static LensLook look;
+    const std::string& value = prop.get();
+    if (value == parsed) return look;
+    parsed = value;
+    look = LensLook();
+    int pct[4] = {50, 60, 12, 0};
+    if (!value.empty() && value != "0") {
+        look.on = true;
+        size_t start = 0;
+        for (int i = 0; i < 4 && start <= value.size(); i++) {
+            const size_t end = value.find(',', start);
+            const std::string part =
+                    value.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            if (!part.empty()) pct[i] = std::clamp(std::atoi(part.c_str()), 0, 100);
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+    }
+    look.bevelDp = 3.0f + pct[0] * 0.13f;       // 3-16 dp deep rim
+    look.refractionDp = pct[1] * 0.32f;         // up to 32 dp shift at the edge
+    look.chromatic = pct[2] * 0.012f;           // up to 1.2
+    look.frost = pct[3] / 100.0f;
+    return look;
+}
+
+static float lensDensity() {
+    static float density = 0.0f;
+    if (density <= 0.0f) {
+        char value[PROP_VALUE_MAX];
+        const int dpi =
+                __system_property_get("ro.sf.lcd_density", value) > 0 ? std::atoi(value) : 0;
+        density = dpi > 0 ? dpi / 160.0f : 3.0f;
+    }
+    return density;
+}
+
+bool BlurFilter::lensActive() {
+    return lensLook().on;
+}
+
 void BlurFilter::setDisplay(const std::string& namePlusId) {
     mLiquidGlass = mLiquidGlassEffect != nullptr && liquidGlassEnabledFor(namePlusId);
 }
@@ -518,7 +577,7 @@ struct GlassLens {
 };
 
 // How far glass rims refract, from Penguin Laboratory's Refraction slider: 0-100% of the
-// strongest bend, 60% by default. debug.lg.sf.lens overrides it while tuning.
+// strongest bend, 60% by default.
 static float refractionStrength() {
     static CachedProperty percent("persist.sys.penguin.liquid_glass_refraction");
     const std::string& value = percent.get();
@@ -689,6 +748,10 @@ static void setLensUniforms(SkRuntimeShaderBuilder& builder, const GlassLens& le
 }
 
 float BlurFilter::lensReach(const SkRRect& region, int32_t material) const {
+    if (material >= 0 && !isCornerFade(material) && !region.isRect() &&
+        mLensGlassEffect != nullptr && lensActive()) {
+        return 0.0f;
+    }
     return glassLens(region, material, mLiquidGlass).shift;
 }
 
@@ -726,6 +789,13 @@ static const CosGlassLayers& cosGlassLayers(int32_t material) {
     static const CosGlassLayers lightCard{SkV4{5, 3, 0, 0},
                                           {argb(0x19404040), argb(0x4D737373), argb(0),
                                            argb(0)}};
+    // A card's region blurs the bare screen, so it takes the panel's layers first.
+    static const CosGlassLayers panelCard{SkV4{5, 2, 5, 3},
+                                          {argb(0xA6000000), argb(0x33999999), argb(0x59404040),
+                                           argb(0x66737373)}};
+    static const CosGlassLayers lightPanelCard{SkV4{5, 2, 5, 3},
+                                               {argb(0x92000000), argb(0x66999999),
+                                                argb(0x59404040), argb(0x66737373)}};
     static const CosGlassLayers headsUp{SkV4{5, 3, 0, 0},
                                         {argb(0x8C595959), argb(0xFF333333), argb(0), argb(0)}};
     static const CosGlassLayers lightHeadsUp{SkV4{5, 3, 0, 0},
@@ -740,9 +810,10 @@ static const CosGlassLayers& cosGlassLayers(int32_t material) {
         case 2:
             return active;
         case 7:
-            return card;
+            return cosGlassStyle() ? panelCard : card;
         case 8:
-            return lightCard;
+            // ColorOS's glass keeps the smoky card in the light theme.
+            return cosGlassStyle() ? lightPanelCard : lightCard;
         case 9:
             return headsUp;
         case 10:
@@ -823,6 +894,9 @@ const SkString kEffectSource_LensGlassEffect(R"(
     uniform float edgePow;
     uniform float frost;
     uniform float vibrancy;
+    uniform float gain;
+    uniform float lift;
+    uniform float rim;
 
     half3 backdrop(float2 uv) {
         if (frost <= 0.001) return originalInput.eval(uv).rgb;
@@ -854,10 +928,12 @@ const SkString kEffectSource_LensGlassEffect(R"(
         float sd = length(max(k, 0.0)) + min(max(k.x, k.y), 0.0) - r;
         float h = min(bevel, minHalf * 0.5);
         half3 color;
+        float x = 0.0;
+        float facing = 0.0;
         if (h < 1.0 || -sd >= h) {
             color = backdrop(xy);
         } else {
-            float x = clamp(1.0 + min(sd, 0.0) / h, 0.0, 1.0);
+            x = clamp(1.0 + min(sd, 0.0) / h, 0.0, 1.0);
             float bend = 1.0 - pow(max(1.0 - pow(x, edgePow), 0.0), 1.0 / edgePow);
             float2 q = abs(c) - hs + min(r * 1.5, minHalf);
             float2 n = (q.x >= 0.0 || q.y >= 0.0)
@@ -865,6 +941,7 @@ const SkString kEffectSource_LensGlassEffect(R"(
                 : (q.x >= q.y ? float2(1.0, 0.0) : float2(0.0, 1.0));
             n *= float2(c.x < 0.0 ? -1.0 : 1.0, c.y < 0.0 ? -1.0 : 1.0);
             float2 dir = normalize(n + c / max(length(c), 0.001));
+            facing = dot(n, normalize(float2(-0.6, -1.0)));
             float disp = min(bend * refraction * h / bevel, minHalf + min(sd, 0.0));
             float2 at = xy - dir * disp;
             float spread = bend * chromatic * 0.3 * h;
@@ -872,6 +949,10 @@ const SkString kEffectSource_LensGlassEffect(R"(
         }
         half luma = dot(color, half3(0.2126, 0.7152, 0.0722));
         color = mix(half3(luma), color, half(vibrancy));
+        color = color * half(gain) + half(lift);
+        float edge = pow(x, 4.0);
+        color += half(rim * edge * (0.55 + 0.45 * facing));
+        color += half(rim * 0.35 * edge * max(-facing, 0.0));
         return half4(clamp(color, half3(0.0), half3(1.0)), 1.0);
     }
 )");
@@ -916,7 +997,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                                 const uint32_t blurRadius, const float zoomScale,
                                 const float blurAlpha,
                                 const SkRect& blurRect, sk_sp<SkImage> blurredImage,
-                                sk_sp<SkImage> input, int32_t material) {
+                                sk_sp<SkImage> input, int32_t material, float minFrost) {
     SFTRACE_CALL();
 
     SkPaint paint;
@@ -966,6 +1047,60 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         return;
     }
 
+    if (material >= 0 && !isCornerFade(material) && !effectRegion.isRect() &&
+        mLensGlassEffect != nullptr && lensActive()) {
+        const LensLook& look = lensLook();
+        const float density = lensDensity();
+        SkMatrix inputMatrix;
+        if (!canvas->getTotalMatrix().invert(&inputMatrix)) {
+            ALOGE("matrix was unable to be inverted");
+        }
+        if (zoomScale != 1.0f) {
+            inputMatrix.preTranslate(blurRect.width() * (1 - zoomScale) / 2.0f,
+                                     blurRect.height() * (1 - zoomScale) / 2.0f);
+            inputMatrix.preScale(zoomScale, zoomScale);
+        }
+        SkRuntimeShaderBuilder lens(mLensGlassEffect);
+        lens.child("blurredInput") = blurShader;
+        lens.child("originalInput") =
+                input != nullptr ? input->makeShader(SkTileMode::kMirror, SkTileMode::kMirror,
+                                                     linearSampling, inputMatrix)
+                                 : blurShader;
+        const SkRect& r = effectRegion.rect();
+        const auto corner = [&](SkRRect::Corner c) {
+            return (effectRegion.radii(c).fX + effectRegion.radii(c).fY) * 0.5f;
+        };
+        const float fade = std::clamp(blurAlpha, 0.0f, 1.0f);
+        const float bevel = std::max(tune("lens_bevel", look.bevelDp) * density, 1.0f);
+        // Square at the top, the card is tucked under the one in front: no rim along the cut.
+        const bool tucked = corner(SkRRect::kUpperLeft_Corner) <= 0.0f &&
+                corner(SkRRect::kUpperRight_Corner) <= 0.0f &&
+                corner(SkRRect::kLowerLeft_Corner) > 0.0f;
+        const float top = tucked
+                ? r.fTop - 2.0f * std::max(bevel, corner(SkRRect::kLowerLeft_Corner)) : r.fTop;
+        lens.uniform("rect") = SkV4{r.fLeft, top, r.fRight, r.fBottom};
+        lens.uniform("cornerRadii") =
+                SkV4{corner(SkRRect::kUpperLeft_Corner), corner(SkRRect::kUpperRight_Corner),
+                     corner(SkRRect::kLowerRight_Corner), corner(SkRRect::kLowerLeft_Corner)};
+        lens.uniform("bevel") = bevel;
+        lens.uniform("refraction") = tune("lens_refraction", look.refractionDp) * density * fade;
+        lens.uniform("chromatic") = tune("lens_chroma", look.chromatic) * fade;
+        lens.uniform("edgePow") = std::clamp(tune("lens_edge_pow", 2.0f), 1.0f, 8.0f);
+        lens.uniform("frost") =
+                std::clamp(std::max(tune("lens_frost", look.frost), minFrost), 0.0f, 1.0f);
+        lens.uniform("vibrancy") = tune("lens_vibrancy", 1.0f + 0.5f * fade);
+        float gain = 1.0f;
+        float lift = 0.0f;
+        applyGlassTint(gain, lift);
+        lens.uniform("gain") = gain;
+        lens.uniform("lift") = lift;
+        lens.uniform("rim") = tune("lens_rim", 0.12f) * glassHighlight();
+        paint.setShader(lens.makeShader());
+        paint.setAntiAlias(true);
+        canvas->drawRRect(effectRegion, paint);
+        return;
+    }
+
     if (material == 0 && mLiquidGlass && mCosGlassEffect != nullptr && cosGlassStyle()) {
         material = effectRegion.isRect() ? 5 : 1;
     }
@@ -982,14 +1117,18 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         glass.uniform("color2") = layers.colors[2];
         glass.uniform("color3") = layers.colors[3];
         // With Liquid Glass, the dark notification card is a denser frost so white text stays
-        // readable.
+        // readable. ColorOS's layers are used as they are.
+        const bool smoky = cosGlassStyle();
         SkV4 lift = material == 11 ? SkV4{1.0f, 0.0f, 1.0f, 0.0f}
-                : material == 7 && mLiquidGlass
-                ? SkV4{tune("card_gain", 0.6f), tune("card_add", 0.0f), tune("card_sat", 1.5f),
-                       0.0f}
+                : (material == 7 || (material == 8 && smoky)) && mLiquidGlass
+                ? SkV4{tune("card_gain", smoky ? 1.0f : 0.6f), tune("card_add", 0.0f),
+                       tune("card_sat", smoky ? 1.0f : 1.5f), 0.0f}
                 : SkV4{tune("cos_gain", 1.0f), tune("cos_add", 0.0f),
                        tune("cos_sat", 1.0f), 0.0f};
         if (mLiquidGlass) applyGlassTint(lift.x, lift.y);
+        if (mLiquidGlass && smoky && material >= 7 && material <= 9) {
+            lift.w = tune("card_cap", 0.46f);
+        }
         glass.uniform("lift") = lift;
         const float highlight = mLiquidGlass ? glassHighlight() : 1.0f;
         const SkRect& rect = effectRegion.rect();
@@ -1001,7 +1140,16 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         const bool card = (material >= 1 && material <= 4) || (material >= 7 && material <= 10);
         const AxRim& ax = axRim();
         static const float kNoRim[20] = {};
-        glass.uniform("axRim").set(card && ax.on ? ax.u : kNoRim, 20);
+        float axValues[20];
+        std::copy(std::begin(ax.u), std::end(ax.u), axValues);
+        // ColorOS's edge line and the glow inside it are stronger in the light theme.
+        if (material == 8 && smoky) {
+            const float line = tune("card_line_light", 1.5f);
+            axValues[9] *= line;
+            axValues[10] *= line;
+            axValues[14] *= tune("card_glow_light", 1.2f);
+        }
+        glass.uniform("axRim").set(card && ax.on ? axValues : kNoRim, 20);
         glass.uniform("axRimColor") = ax.color;
         glass.uniform("axTint") = card ? axTint() : SkV4{0, 0, 0, 0};
         if (card && !ax.on) {

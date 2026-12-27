@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <ui/BlurRegion.h>
+
 #include <SkCanvas.h>
 #include <SkImage.h>
 #include <SkRuntimeEffect.h>
@@ -65,7 +67,7 @@ public:
                                 const uint32_t blurRadius, const float zoomScale,
                                 const float blurAlpha, const SkRect& blurRect,
                                 sk_sp<SkImage> blurredImage, sk_sp<SkImage> input,
-                                int32_t material = 0);
+                                int32_t material = 0, float minFrost = 0.0f);
 
     float getMaxCrossFadeRadius() const;
 
@@ -86,6 +88,14 @@ public:
     // Whether the shade (Quick Settings and notifications) uses Liquid Glass; when off it keeps
     // the plain blur while the rest of the system stays glass.
     static bool shadeGlass();
+
+    static bool lensActive();
+
+    static bool usesLens(const BlurRegion& region) {
+        return lensActive() && region.material >= 0 && !isCornerFade(region.material) &&
+                (region.cornerRadiusTLX > 0.0f || region.cornerRadiusTRX > 0.0f ||
+                 region.cornerRadiusBLX > 0.0f || region.cornerRadiusBRX > 0.0f);
+    }
 
     // Picks Liquid Glass or plain blur for the display about to be drawn.
     void setDisplay(const std::string& namePlusId);
